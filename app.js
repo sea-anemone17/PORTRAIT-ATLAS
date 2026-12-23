@@ -4,9 +4,10 @@
   const DEFAULT_CROP = {x:.24,y:.03,w:.52,h:.27};
   const state = {
     title:"새 캐릭터", base:null, items:[], crop:{...DEFAULT_CROP},
-    pageSize:40, columns:6, format:"wide", theme:"light",
-    repeatStanding:true, page:0, sourceSize:null
+    pageSize:48, columns:8, format:"a4", theme:"light",
+    repeatStanding:false, showStanding:false, page:0, sourceSize:null
   };
+  const EDIT_SIZE=48; let editPage=0;
   let baseImage = null, cropBounds = null, cropDrag = null;
   let thumbnailVersion = 0, thumbnailTimer = null, saveTimer = null;
   let toastTimer = null, movingId = null, busy = false, dbPromise = null;
@@ -55,7 +56,7 @@
     return {
       title:state.title, crop:{...state.crop}, pageSize:state.pageSize,
       columns:state.columns, format:state.format, theme:state.theme,
-      repeatStanding:state.repeatStanding, page:state.page,
+      repeatStanding:state.repeatStanding, showStanding:state.showStanding, page:state.page,
       sourceSize:state.sourceSize, baseId:state.base?.id||null,
       items:state.items.map(x=>({id:x.id,label:x.label||""}))
     };
@@ -110,8 +111,7 @@
     state.base=entry; state.sourceSize={...dimensions};
     $("baseFileName").textContent=file.name;
     await loadBaseImage();
-    render();
-    queueThumbnails();
+    clearThumbs();render();
     if(store) {
       try {await putFiles([entry]); if(oldId)await deleteFiles([oldId]); scheduleSave();}
       catch(e){notify("기기 자동저장에 실패했습니다. 프로젝트 파일로 저장해 주세요.",true);}
@@ -142,7 +142,7 @@
       label:"",thumb:null
     }));
     state.items.push(...additions);
-    render(); queueThumbnails();
+    render();
     try{await putFiles(additions);scheduleSave();}
     catch(e){notify("자동저장 공간이 부족할 수 있습니다. 프로젝트 파일로 저장해 주세요.",true);}
     notify(additions.length+"개 포트레이트를 추가했습니다.");
@@ -155,10 +155,11 @@
     const h=clamp(Math.round(c.h*height),1,height-y);
     return {x,y,w,h};
   }
-  async function createCroppedBitmap(file,dimensions) {
+  async function createCroppedBitmap(file,dimensions,maxSide=0) {
     const s=dimensions||state.sourceSize||await measure(file);
     const c=cropPixels(s.width,s.height);
-    return createImageBitmap(file,c.x,c.y,c.w,c.h);
+    const scale=maxSide?Math.min(1,maxSide/Math.max(c.w,c.h)):1;
+    return createImageBitmap(file,c.x,c.y,c.w,c.h,scale<1?{resizeWidth:Math.max(1,Math.round(c.w*scale)),resizeHeight:Math.max(1,Math.round(c.h*scale)),resizeQuality:"high"}:{});
   }
   function drawContained(ctx,image,x,y,w,h) {
     const iw=image.width||image.naturalWidth,ih=image.height||image.naturalHeight;
@@ -167,52 +168,48 @@
     const dw=iw*scale,dh=ih*scale;
     ctx.drawImage(image,x+(w-dw)/2,y+(h-dh)/2,dw,dh);
   }
-  function updateCardThumb(item) {
-    const card=[...$("cards").children].find(el=>el.dataset.id===item.id);
-    const art=card?.querySelector(".expression-art");
-    if(!art||!item.thumb)return;
-    let img=art.querySelector("img");
-    if(!img) {
-      const placeholder=art.querySelector(".muted");
-      if(placeholder)placeholder.remove();
-      img=document.createElement("img");
-      art.insertBefore(img,art.firstChild);
-    }
-    img.src=item.thumb;
-    img.alt=item.label||"표정 미리보기";
-  }
-  function queueThumbnails() {
+  function releaseThumb(item){if(item.thumb)URL.revokeObjectURL(item.thumb);item.thumb=null;}
+  function clearThumbs(){++thumbnailVersion;clearTimeout(thumbnailTimer);state.items.forEach(releaseThumb);}
+  function queueThumbnails(invalidate=false){
+    if(invalidate){clearThumbs();renderCards();renderPreview();}
     clearTimeout(thumbnailTimer);
     const version=++thumbnailVersion;
-    state.items.forEach(x=>x.thumb=null);
-    renderCards(); renderPreview();
-    if(!state.items.length)return;
-    thumbnailTimer=setTimeout(()=>generateThumbnails(version),180);
+    const entries=[...new Map([...onPage(),...state.items.slice(editPage*EDIT_SIZE,(editPage+1)*EDIT_SIZE)].map(x=>[x.id,x])).values()];
+    const ids=new Set(entries.map(x=>x.id));
+    state.items.forEach(x=>{if(x.thumb&&!ids.has(x.id))releaseThumb(x);});
+    thumbnailTimer=setTimeout(()=>generateThumbnails(version,entries),100);
   }
-  async function generateThumbnails(version) {
-    const canvas=document.createElement("canvas");
-    canvas.width=240;canvas.height=240;
-    const ctx=canvas.getContext("2d");
-    let finished=0;
-    const entries=[...state.items];
-    for(const item of entries) {
-      if(version!==thumbnailVersion) return;
-      try {
-        const bitmap=await createCroppedBitmap(item.file);
-        ctx.clearRect(0,0,240,240);
-        drawContained(ctx,bitmap,7,7,226,226);
-        bitmap.close();
-        if(version!==thumbnailVersion) return;
-        item.thumb=canvas.toDataURL("image/png");
-      } catch(e) {console.warn("Thumbnail failed:",item.name,e);item.thumb=null;}
-      updateCardThumb(item);
-      finished++;
-      if(finished%5===0||finished===entries.length){
-        $("cropStatus").textContent=finished===entries.length?"크롭 적용 완료 · "+finished+"장":"얼굴 추출 중 · "+finished+" / "+entries.length;
-        renderPreview();
-        await sleepFrame();
+  async function generateThumbnails(version,entries){
+    const canvas=document.createElement("canvas"),ctx=canvas.getContext("2d");
+    try{
+      for(let i=0;i<entries.length;i++){
+        const item=entries[i];
+        if(version!==thumbnailVersion)return;
+        while(busy){await sleepFrame();if(version!==thumbnailVersion)return;}
+        if(!item.thumb){
+          let bmp;
+          try{
+            bmp=await createCroppedBitmap(item.file,null,360);
+            if(version!==thumbnailVersion)return;
+            canvas.width=bmp.width;canvas.height=bmp.height;ctx.drawImage(bmp,0,0);
+            const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
+            if(version!==thumbnailVersion)return;
+            if(blob)item.thumb=URL.createObjectURL(blob);
+          }catch(e){console.warn("Thumbnail failed",item.name,e);}
+          finally{bmp?.close();}
+        }
+        if(version!==thumbnailVersion)return;
+        if(item.thumb)for(const host of [$("cards"),$("pagePreview")]){
+          const target=host.querySelector('[data-id="'+CSS.escape(item.id)+'"]');
+          const art=target?.querySelector(".expression-art")||target;
+          if(!art)continue;
+          let img=art.querySelector("img");
+          if(!img){art.querySelector(".thumb-placeholder")?.remove();img=document.createElement("img");img.alt=item.label||item.name;img.decoding="async";art.prepend(img);}
+          img.src=item.thumb;
+        }
+        if(i%4===3||i===entries.length-1){$("cropStatus").textContent="현재 화면 · "+(i+1)+" / "+entries.length;await sleepFrame();}
       }
-    }
+    }finally{canvas.width=canvas.height=1;}
   }
   function updateCrop(c) {
     const x=clamp(Number(c.x)||0,0,.99);
@@ -220,7 +217,7 @@
     const w=clamp(Number(c.w)||0,.01,1-x);
     const h=clamp(Number(c.h)||0,.01,1-y);
     state.crop={x,y,w,h};
-    setCropInputs(); drawCrop(); drawSample(); queueThumbnails(); scheduleSave();
+    setCropInputs(); drawCrop(); drawSample(); queueThumbnails(true); scheduleSave();
   }
   function setCropInputs(){
     const c=state.crop;
@@ -304,7 +301,6 @@
   const onPage=()=>state.items.slice(state.page*state.pageSize,(state.page+1)*state.pageSize);
   function renderCounts() {
     $("faceCount").textContent=state.items.length+"장";
-    $("introCount").textContent=formatNumber(state.items.length);
     $("pageNumber").textContent=formatNumber(state.page+1)+" / "+formatNumber(pages());
     $("pageDescription").textContent=state.items.length?state.items.length+"개 표정 · 페이지당 "+state.pageSize+"개":"이미지를 추가하면 도감이 만들어집니다.";
     $("prevPage").disabled=state.page===0;
@@ -318,59 +314,57 @@
     if(text!==undefined)el.textContent=text;
     return el;
   }
-  function renderPreview() {
-    const host=$("pagePreview");
-    host.classList.toggle("a4",state.format==="a4");
-    host.replaceChildren();
-    if(!state.base&&!state.items.length){
-      const empty=node("div","poster-empty");
-      empty.append(node("strong",null,"✳  YOUR ATLAS BEGINS HERE"),
-        node("p",null,"왼쪽에서 기본 스탠딩과 표정 파일을 불러오면 이곳에 도감이 자동으로 완성됩니다."));
-      host.append(empty);return;
+  function pageLayout(pageIndex){
+    const [w,h]=state.format==="a4"?[3508,2480]:[2560,1440];
+    const list=state.items.slice(pageIndex*state.pageSize,(pageIndex+1)*state.pageSize);
+    const showStanding=!!state.base&&state.showStanding&&(state.repeatStanding||pageIndex===0);
+    const m=w*.018,y=h*.065,gap=w*.004,standingW=showStanding?w*.20:0;
+    const x=m+(showStanding?standingW+gap:0),gridH=h-y-h*.018;
+    const cols=state.columns,rows=Math.max(1,Math.ceil(state.pageSize/cols));
+    const cw=(w-m-x-gap*(cols-1))/cols,ch=(gridH-gap*(rows-1))/rows;
+    return {w,h,m,y,gap,x,standingW,gridH,cw,ch,cols,font:Math.max(10,Math.min(cw*.09,ch*.12,28)),list,showStanding};
+  }
+  function position(el,x,y,w,h,g){
+    Object.assign(el.style,{left:(x/g.w*100)+"%",top:(y/g.h*100)+"%",width:(w/g.w*100)+"%",height:(h/g.h*100)+"%"});
+  }
+  function renderPreview(){
+    const host=$("pagePreview"),g=pageLayout(state.page);
+    host.classList.toggle("a4",state.format==="a4");host.replaceChildren();
+    if(!state.base&&!state.items.length){const empty=node("div","poster-empty");empty.append(node("strong",null,"이미지를 추가해 주세요"));host.append(empty);return;}
+    const poster=node("div","poster"),header=node("div","poster-top");
+    header.append(node("div","poster-title",state.title||"새 캐릭터"),node("span","poster-page",formatNumber(state.page+1)+" / "+formatNumber(pages())));
+    position(header,g.m,0,g.w-g.m*2,g.y,g);poster.append(header);
+    if(g.showStanding){
+      const standing=node("div","poster-standing");position(standing,g.m,g.y,g.standingW,g.gridH,g);
+      const img=document.createElement("img");img.src=state.base.url;img.alt="기본 전신 스탠딩";standing.append(img);poster.append(standing);
     }
-    const poster=node("div","poster"+(state.theme==="dark"?" dark":""));
-    const header=node("div","poster-top");
-    const heading=node("div");
-    heading.append(node("div","poster-small","P O R T R A I T  /  A T L A S"),
-      node("div","poster-title",state.title||"새 캐릭터"));
-    header.append(heading,node("span","poster-page",formatNumber(state.page+1)+" / "+formatNumber(pages())));
-    const body=node("div","poster-body"),left=node("div","poster-left");
-    const standing=node("div","poster-standing");
-    if(state.base && (state.repeatStanding||state.page===0)){
-      const img=document.createElement("img");img.src=state.base.url;img.alt="기본 전신 스탠딩";standing.append(img);
-    }else{
-      standing.append(node("span","poster-small",state.base?"EXPRESSION ARCHIVE":"NO STANDING"));
-    }
-    left.append(standing,node("span","poster-left-label","CHARACTER / FULL STANDING"));
-    const right=node("div","poster-right"),grid=node("div","poster-grid");
-    const list=onPage(),rows=Math.max(1,Math.ceil(list.length/state.columns));
-    grid.style.setProperty("--cols",state.columns);
-    grid.style.setProperty("--rows",rows);
-    for(let i=0;i<list.length;i++){
-      const item=list[i],chip=node("div","face-chip");
-      if(item.thumb) {
-        const img=document.createElement("img");img.src=item.thumb;img.alt=item.label||item.name;chip.append(img);
-      }else chip.append(node("span","muted","…"));
-      chip.append(node("span",null,item.label.trim()||formatNumber(state.page*state.pageSize+i+1)));
-      grid.append(chip);
-    }
-    right.append(grid);body.append(left,right);poster.append(header,body);host.append(poster);
+    g.list.forEach((item,i)=>{
+      const chip=node("div","face-chip");chip.dataset.id=item.id;
+      position(chip,g.x+(i%g.cols)*(g.cw+g.gap),g.y+Math.floor(i/g.cols)*(g.ch+g.gap),g.cw,g.ch,g);
+      if(item.thumb){const img=document.createElement("img");img.src=item.thumb;img.alt=item.label||item.name;img.decoding="async";chip.append(img);}
+      else chip.append(node("span","thumb-placeholder","…"));
+      const label=node("span","face-label",item.label.trim()||formatNumber(state.page*state.pageSize+i+1));
+      label.style.fontSize=(g.font/g.w*100)+"cqw";chip.append(label);poster.append(chip);
+    });
+    host.append(poster);
   }
   function renderCards() {
     const host=$("cards");host.replaceChildren();
+    const total=Math.max(1,Math.ceil(state.items.length/EDIT_SIZE));editPage=clamp(editPage,0,total-1);
+    $("editNumber").textContent=(editPage+1)+" / "+total;$("editPrev").disabled=editPage===0;$("editNext").disabled=editPage>=total-1;
     if(!state.items.length){
       const empty=node("div","empty-state");
       empty.append(node("span","empty-symbol","✳"),node("strong",null,"아직 등록된 표정이 없습니다."),
         node("p",null,"표정 스탠딩 여러 장을 한 번에 추가해 주세요."));
       host.append(empty);return;
     }
-    state.items.forEach((item,index)=>{
+    state.items.slice(editPage*EDIT_SIZE,(editPage+1)*EDIT_SIZE).forEach((item,localIndex)=>{const index=editPage*EDIT_SIZE+localIndex;
       const card=node("article","expression-card");
       card.dataset.id=item.id;
       const art=node("div","expression-art");
       if(item.thumb) {
-        const img=document.createElement("img");img.src=item.thumb;img.alt=item.label||"표정 미리보기";art.append(img);
-      } else art.append(node("span","muted","얼굴 추출 중…"));
+        const img=document.createElement("img");img.src=item.thumb;img.alt=item.label||"표정 미리보기";img.loading="lazy";img.decoding="async";art.append(img);
+      } else art.append(node("span","thumb-placeholder muted","얼굴 추출 중…"));
       art.append(node("span","card-index",formatNumber(index+1)));
       const actions=node("div","card-actions");
       const grab=node("button","tiny-btn","⠿");grab.type="button";grab.draggable=true;grab.title="잡고 끌어 순서 변경";grab.setAttribute("aria-label","순서 드래그");
@@ -410,18 +404,19 @@
     $("pageSize").value=String(state.pageSize);
     $("columns").value=String(state.columns);
     $("format").value=state.format;
-    $("theme").value=state.theme;
-    $("repeatStanding").checked=state.repeatStanding;
+    $("showStanding").checked=state.showStanding;
+    $("repeatStanding").checked=state.repeatStanding;$("repeatStanding").disabled=!state.showStanding;
     $("baseFileName").textContent=state.base?.name||"클릭 또는 파일을 끌어다 놓기";
-    setCropInputs();renderCounts();renderPreview();renderCards();drawCrop();drawSample();
+    setCropInputs();renderCounts();renderCards();renderPreview();drawCrop();drawSample();queueThumbnails();
   }
   function moveItem(from,to){
     if(from===to||from<0||to<0||to>=state.items.length)return;
     const [entry]=state.items.splice(from,1);
     state.items.splice(to,0,entry);
-    renderCounts();renderCards();renderPreview();scheduleSave();
+    editPage=Math.floor(to/EDIT_SIZE);renderCounts();renderCards();renderPreview();queueThumbnails();scheduleSave();
   }
   async function removeItem(itemId){
+    const item=state.items.find(x=>x.id===itemId);if(item)releaseThumb(item);++thumbnailVersion;clearTimeout(thumbnailTimer);
     state.items=state.items.filter(x=>x.id!==itemId);
     try{await deleteFiles([itemId]);}catch(e){console.warn(e);}
     render();scheduleSave();
@@ -430,69 +425,35 @@
     state.pageSize=Number($("pageSize").value);
     state.columns=Number($("columns").value);
     state.format=$("format").value;
-    state.theme=$("theme").value;
-    state.repeatStanding=$("repeatStanding").checked;
+    state.showStanding=$("showStanding").checked;
+    state.repeatStanding=$("repeatStanding").checked;$("repeatStanding").disabled=!state.showStanding;
     state.page=clamp(state.page,0,pages()-1);
-    renderCounts();renderPreview();scheduleSave();
+    renderCounts();renderPreview();queueThumbnails();scheduleSave();
   }
 
-  function choosePalette(){
-    return state.theme==="dark"
-      ? {bg:"#20232c",panel:"#2c303a",tile:"#303440",text:"#f6f2ea",muted:"#c3b5a2",line:"#4c505b"}
-      : {bg:"#fffdf9",panel:"#f0ece5",tile:"#f8f5f0",text:"#292c32",muted:"#9b815f",line:"#e3ddd2"};
-  }
-  function fillRound(ctx,x,y,w,h,r,color){
-    if(w<=0||h<=0)return;
-    ctx.fillStyle=color;ctx.beginPath();ctx.roundRect(x,y,w,h,Math.min(r,w/2,h/2));ctx.fill();
-  }
-  function text(ctx,value,x,y,size,color,font="sans-serif",align="left",weight=500,maxWidth=undefined){
-    ctx.fillStyle=color;ctx.textAlign=align;ctx.textBaseline="alphabetic";
-    ctx.font=weight+" "+Math.max(8,Math.round(size))+"px "+font;
-    if(Number.isFinite(maxWidth))ctx.fillText(String(value),x,y,maxWidth);
-    else ctx.fillText(String(value),x,y);
-  }
   async function drawPage(pageIndex){
-    const [w,h]=state.format==="a4"?[3508,2480]:[2560,1440];
-    const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;
-    const ctx=canvas.getContext("2d",{alpha:false});
-    const p=choosePalette();
-    ctx.fillStyle=p.bg;ctx.fillRect(0,0,w,h);
-    const m=Math.round(w*.043),top=Math.round(h*.055);
-    text(ctx,"P O R T R A I T   /   A T L A S",m,top,Math.round(h*.017),p.muted,"sans-serif","left",700);
-    text(ctx,state.title||"새 캐릭터",m,top+h*.066,h*.048,p.text,"Georgia, serif","left",500,w*.78);
-    text(ctx,formatNumber(pageIndex+1)+"  /  "+formatNumber(pages()),w-m,top+h*.069,h*.027,p.muted,"Georgia, serif","right",500);
-    ctx.strokeStyle=p.line;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(m,h*.165);ctx.lineTo(w-m,h*.165);ctx.stroke();
-    const y=h*.198,bottom=h*.94,contentH=bottom-y;
-    const leftX=m,leftW=w*.292,rightX=w*.395,rightW=w-rightX-m;
-    fillRound(ctx,leftX,y,leftW,contentH-h*.034,10,p.panel);
-    if(state.base && (state.repeatStanding||pageIndex===0)){
-      let bmp=null;
-      try{bmp=await createImageBitmap(state.base.file);drawContained(ctx,bmp,leftX+18,y+18,leftW-36,contentH-h*.055-36);}
-      catch(e){console.warn("Standing export failed",e);}
-      finally{if(bmp)bmp.close();}
-    }else text(ctx,"EXPRESSION ARCHIVE",leftX+leftW/2,y+contentH/2,h*.02,p.muted,"sans-serif","center",500);
-    text(ctx,"CHARACTER  /  FULL STANDING",leftX,y+contentH-h*.006,h*.015,p.muted,"sans-serif","left",600,leftW);
-    const list=state.items.slice(pageIndex*state.pageSize,(pageIndex+1)*state.pageSize);
-    const cols=state.columns,rows=Math.max(1,Math.ceil(list.length/cols));
-    const gap=Math.max(9,Math.round(w*.008));
-    const cellW=(rightW-gap*(cols-1))/cols;
-    const cellH=(contentH-gap*(rows-1))/rows;
-    for(let i=0;i<list.length;i++){
-      const item=list[i],col=i%cols,row=Math.floor(i/cols);
-      const x=rightX+col*(cellW+gap),cy=y+row*(cellH+gap);
-      fillRound(ctx,x,cy,cellW,cellH,Math.min(9,cellH*.1),p.tile);
-      let bitmap=null;
-      const labelH=Math.min(Math.max(22,cellH*.20),55);
-      try{
-        bitmap=await createCroppedBitmap(item.file);
-        drawContained(ctx,bitmap,x+cellW*.06,cy+cellH*.045,cellW*.88,cellH-labelH-cellH*.08);
-      }catch(e){console.warn("Expression export failed:",item.name,e);}
-      finally{if(bitmap)bitmap.close();}
-      const label=item.label.trim()||formatNumber(pageIndex*state.pageSize+i+1);
-      const fontSize=clamp(Math.min(cellW*.095,cellH*.16),12,31);
-      text(ctx,label,x+cellW/2,cy+cellH-labelH*.33,fontSize,p.text,"sans-serif","center",650,cellW-16);
-    }
-    return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error("PNG를 만들지 못했습니다.")),"image/png"));
+    const g=pageLayout(pageIndex),{w,h}=g,canvas=document.createElement("canvas");
+    canvas.width=w;canvas.height=h;const ctx=canvas.getContext("2d",{alpha:false});
+    try{
+      ctx.fillStyle="#fff";ctx.fillRect(0,0,w,h);
+      ctx.fillStyle="#242424";ctx.font="600 "+Math.round(h*.027)+"px sans-serif";ctx.textBaseline="middle";ctx.textAlign="left";
+      ctx.fillText(state.title||"새 캐릭터",g.m,g.y*.5,w*.78);
+      ctx.font="400 "+Math.round(h*.017)+"px sans-serif";ctx.textAlign="right";
+      ctx.fillText(formatNumber(pageIndex+1)+" / "+formatNumber(pages()),w-g.m,g.y*.5);
+      if(g.showStanding){let bmp;try{bmp=await createImageBitmap(state.base.file);drawContained(ctx,bmp,g.m,g.y,g.standingW,g.gridH);}finally{bmp?.close();}}
+      for(let i=0;i<g.list.length;i++){
+        const item=g.list[i],x=g.x+i%g.cols*(g.cw+g.gap),y=g.y+Math.floor(i/g.cols)*(g.ch+g.gap);
+        let bmp;try{bmp=await createCroppedBitmap(item.file,null,Math.ceil(Math.max(g.cw,g.ch)));drawContained(ctx,bmp,x,y,g.cw,g.ch);}
+        catch(e){throw new Error(item.name+" 이미지 내보내기 실패");}finally{bmp?.close();}
+        const label=item.label.trim()||formatNumber(pageIndex*state.pageSize+i+1),pad=g.font*.22,max=g.cw-pad*4;
+        ctx.font="600 "+Math.round(g.font)+"px sans-serif";ctx.textAlign="left";ctx.textBaseline="top";
+        let shown=label;if(ctx.measureText(shown).width>max){const chars=Array.from(label);while(chars.length&&ctx.measureText(chars.join("")+"…").width>max)chars.pop();shown=chars.join("")+"…";}
+        ctx.fillStyle="#fff";ctx.fillRect(x+pad,y+pad,Math.min(g.cw-pad*2,ctx.measureText(shown).width+pad*2),g.font+pad*2);
+        ctx.fillStyle="#242424";ctx.fillText(shown,x+pad*2,y+pad*2,max);
+        if(i%4===3)await sleepFrame();
+      }
+      return await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error("PNG를 만들지 못했습니다.")),"image/png"));
+    }finally{canvas.width=canvas.height=1;}
   }
   function download(blob,name){
     const url=URL.createObjectURL(blob);
@@ -500,10 +461,12 @@
     document.body.append(a);a.click();a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),60000);
   }
-  function crc32(bytes) {
+  async function crc32(blob){
     let c=-1;
-    for(const b of bytes){
-      c=(c>>>8)^CRC_TABLE[(c^b)&255];
+    for(let offset=0;offset<blob.size;offset+=1048576){
+      const bytes=new Uint8Array(await blob.slice(offset,offset+1048576).arrayBuffer());
+      for(let i=0;i<bytes.length;i++)c=(c>>>8)^CRC_TABLE[(c^bytes[i])&255];
+      await sleepFrame();
     }
     return (c^-1)>>>0;
   }
@@ -516,23 +479,24 @@
     }
     return table;
   })();
-  function zipFiles(files){
+  async function zipFiles(files){
+    if(files.length>65535||files.reduce((n,f)=>n+f.blob.size+512,22)>=0xffffffff)throw new Error("ZIP 용량 제한을 초과했습니다. 페이지별 PNG를 이용해 주세요.");
     const local=[],central=[];let offset=0,centralSize=0;
     for(const file of files){
-      const name=encoder.encode(file.name),data=file.bytes,crc=crc32(data);
+      const name=encoder.encode(file.name),data=file.blob,crc=await crc32(data);
       const header=new Uint8Array(30+name.length),h=new DataView(header.buffer);
       h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);
       h.setUint16(6,0x0800,true);h.setUint16(8,0,true);
-      h.setUint32(14,crc,true);h.setUint32(18,data.byteLength,true);h.setUint32(22,data.byteLength,true);
+      h.setUint32(14,crc,true);h.setUint32(18,data.size,true);h.setUint32(22,data.size,true);
       h.setUint16(26,name.length,true);header.set(name,30);
       local.push(header,data);
       const record=new Uint8Array(46+name.length),r=new DataView(record.buffer);
       r.setUint32(0,0x02014b50,true);r.setUint16(4,20,true);r.setUint16(6,20,true);
       r.setUint16(8,0x0800,true);r.setUint16(10,0,true);
-      r.setUint32(16,crc,true);r.setUint32(20,data.byteLength,true);r.setUint32(24,data.byteLength,true);
+      r.setUint32(16,crc,true);r.setUint32(20,data.size,true);r.setUint32(24,data.size,true);
       r.setUint16(28,name.length,true);r.setUint32(42,offset,true);
       record.set(name,46);central.push(record);
-      offset+=header.length+data.byteLength;centralSize+=record.length;
+      offset+=header.length+data.size;centralSize+=record.length;
     }
     const end=new Uint8Array(22),dv=new DataView(end.buffer);
     dv.setUint32(0,0x06054b50,true);
@@ -541,10 +505,10 @@
     return new Blob([...local,...central,end],{type:"application/zip"});
   }
   async function withBusy(fn){
-    if(busy)return;busy=true;renderCounts();
+    if(busy)return;busy=true;renderCounts();document.querySelector(".shell").inert=true;document.querySelector(".topbar").inert=true;
     try{await fn();}
     catch(e){console.error(e);notify("작업 중 오류가 발생했습니다: "+e.message,true);}
-    finally{busy=false;renderCounts();}
+    finally{busy=false;document.querySelector(".shell").inert=false;document.querySelector(".topbar").inert=false;renderCounts();}
   }
   async function downloadCurrent() {
     if(!state.items.length)return notify("표정 이미지를 먼저 추가해 주세요.",true);
@@ -562,10 +526,10 @@
       for(let p=0;p<pages();p++){
         notify("전체 도감 제작 중 · "+(p+1)+" / "+pages()+"페이지");
         const png=await drawPage(p);
-        files.push({name:filename(state.title)+"_"+formatNumber(p+1)+".png",bytes:new Uint8Array(await png.arrayBuffer())});
+        files.push({name:filename(state.title)+"_"+formatNumber(p+1)+".png",blob:png});
         await sleepFrame();
       }
-      const zipped=zipFiles(files);
+      notify("ZIP 파일 정리 중…");const zipped=await zipFiles(files);
       download(zipped,filename(state.title)+"_ATLAS.zip");
       notify("총 "+files.length+"페이지를 ZIP으로 저장했습니다.");
     });
@@ -609,15 +573,15 @@
         offset+=entry.size;
       }
       if(state.base?.url)URL.revokeObjectURL(state.base.url);
-      state.base=null;state.items=[];
+      clearThumbs();editPage=0;state.base=null;state.items=[];
       const meta=manifest.meta||{};
       Object.assign(state,{
         title:String(meta.title||"새 캐릭터"),
         crop:meta.crop||{...DEFAULT_CROP},
-        pageSize:[12,20,30,40,48].includes(meta.pageSize)?meta.pageSize:40,
-        columns:[4,5,6,8].includes(meta.columns)?meta.columns:6,
-        format:meta.format==="a4"?"a4":"wide",theme:meta.theme==="dark"?"dark":"light",
-        repeatStanding:meta.repeatStanding!==false,
+        pageSize:[12,20,30,40,48,64,80,96].includes(meta.pageSize)?meta.pageSize:48,
+        columns:[4,5,6,8,10,12].includes(meta.columns)?meta.columns:8,
+        format:meta.format==="wide"?"wide":"a4",theme:"light",
+        repeatStanding:meta.repeatStanding===true, showStanding:meta.showStanding===true,
         page:Math.max(0,Number(meta.page)||0),sourceSize:meta.sourceSize||null
       });
       for(const entry of entries) {
@@ -626,7 +590,7 @@
         }else if(entry.role==="expression")state.items.push(entry);
       }
       if(state.base&&!state.sourceSize)state.sourceSize={width:state.base.width,height:state.base.height};
-      await loadBaseImage();render();queueThumbnails();
+      await loadBaseImage();render();
       try{await clearDb();await putFiles(entries);await saveMeta();}
       catch(e){notify("파일은 열렸지만 브라우저 자동저장에 실패했습니다.",true);return;}
       notify("프로젝트 "+state.items.length+"개 표정을 복원했습니다.");
@@ -644,11 +608,11 @@
       Object.assign(state,{
         title:s.title||"새 캐릭터",
         crop:s.crop||{...DEFAULT_CROP},
-        pageSize:[12,20,30,40,48].includes(s.pageSize)?s.pageSize:40,
-        columns:[4,5,6,8].includes(s.columns)?s.columns:6,
-        format:s.format==="a4"?"a4":"wide",
-        theme:s.theme==="dark"?"dark":"light",
-        repeatStanding:s.repeatStanding!==false,
+        pageSize:[12,20,30,40,48,64,80,96].includes(s.pageSize)?s.pageSize:48,
+        columns:[4,5,6,8,10,12].includes(s.columns)?s.columns:8,
+        format:s.format==="wide"?"wide":"a4",
+        theme:"light",
+        repeatStanding:s.repeatStanding===true, showStanding:s.showStanding===true,
         page:s.page||0,sourceSize:s.sourceSize||null
       });
       const base=s.baseId?map.get(s.baseId):null;
@@ -658,18 +622,18 @@
         return f?{...f,file:f.blob,label:x.label||"",thumb:null}:null;
       }).filter(Boolean);
       if(state.base||state.items.length){
-        await loadBaseImage();render();queueThumbnails();
+        await loadBaseImage();render();
         notify("이전 작업을 복원했습니다.");
       }
     }catch(e){console.warn("Could not restore browser workspace",e);}
   }
   async function resetProject(){
     if((state.base||state.items.length)&&!confirm("현재 작업을 초기화할까요? 먼저 .patlas 프로젝트로 저장해 두는 것을 권장합니다."))return;
-    ++thumbnailVersion;clearTimeout(thumbnailTimer);clearTimeout(saveTimer);
+    clearThumbs();editPage=0;clearTimeout(saveTimer);
     if(state.base?.url)URL.revokeObjectURL(state.base.url);
     state.base=null;state.items=[];state.title="새 캐릭터";state.crop={...DEFAULT_CROP};
-    state.sourceSize=null;state.page=0;state.pageSize=40;state.columns=6;
-    state.format="wide";state.theme="light";state.repeatStanding=true;
+    state.sourceSize=null;state.page=0;state.pageSize=48;state.columns=8;
+    state.format="a4";state.theme="light";state.repeatStanding=false;state.showStanding=false;
     baseImage=null;$("cropStatus").textContent="";
     try{await clearDb();}catch(e){console.warn(e);}
     render();notify("새 프로젝트를 시작했습니다.");
@@ -694,9 +658,11 @@
     $("projectTitle").addEventListener("input",e=>{
       state.title=e.target.value;renderPreview();scheduleSave();
     });
-    ["pageSize","columns","format","theme","repeatStanding"].forEach(key=>$(key).addEventListener("change",updateOptions));
-    $("prevPage").addEventListener("click",()=>{state.page=Math.max(0,state.page-1);renderCounts();renderPreview();scheduleSave();});
-    $("nextPage").addEventListener("click",()=>{state.page=Math.min(pages()-1,state.page+1);renderCounts();renderPreview();scheduleSave();});
+    ["pageSize","columns","format","showStanding","repeatStanding"].forEach(key=>$(key).addEventListener("change",updateOptions));
+    $("prevPage").addEventListener("click",()=>{state.page=Math.max(0,state.page-1);renderCounts();renderPreview();queueThumbnails();scheduleSave();});
+    $("nextPage").addEventListener("click",()=>{state.page=Math.min(pages()-1,state.page+1);renderCounts();renderPreview();queueThumbnails();scheduleSave();});
+    $("editPrev").addEventListener("click",()=>{editPage--;renderCards();queueThumbnails();});
+    $("editNext").addEventListener("click",()=>{editPage++;renderCards();queueThumbnails();});
     $("downloadPage").addEventListener("click",downloadCurrent);
     $("downloadAll").addEventListener("click",downloadAll);
     $("saveProject").addEventListener("click",exportProject);
@@ -707,12 +673,12 @@
     });
     $("newProject").addEventListener("click",resetProject);
     $("sortByName").addEventListener("click",()=>{
-      state.items.sort(naturalSort);renderCards();renderPreview();scheduleSave();notify("파일명순으로 정렬했습니다.");
+      state.items.sort(naturalSort);editPage=0;renderCards();renderPreview();queueThumbnails();scheduleSave();notify("파일명순으로 정렬했습니다.");
     });
     $("removeAllFaces").addEventListener("click",async()=>{
       if(!state.items.length)return;
       if(!confirm("등록된 표정 "+state.items.length+"개를 모두 삭제할까요?"))return;
-      ++thumbnailVersion;clearTimeout(thumbnailTimer);
+      clearThumbs();editPage=0;
       const ids=state.items.map(x=>x.id);state.items=[];state.page=0;
       try{await deleteFiles(ids);}catch(e){console.warn(e);}
       render();scheduleSave();notify("표정 목록을 비웠습니다.");
