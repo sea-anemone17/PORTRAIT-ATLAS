@@ -97,6 +97,10 @@
     const dimensions={width:bmp.width,height:bmp.height};
     bmp.close(); return dimensions;
   }
+  function labelFromFilename(name) {
+    const stem=String(name||"").replace(/\.[^.]+$/,"").normalize("NFC").trim();
+    return /^\d+$/.test(stem) ? "" : stem.slice(0,50);
+  }
   function suitable(file) {
     return file && (file.type.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(file.name));
   }
@@ -139,7 +143,7 @@
     }
     const additions=incoming.map(f=>({
       id:id(),name:f.name,type:f.type||"image/png",file:f,
-      label:"",thumb:null
+      label:labelFromFilename(f.name),thumb:null
     }));
     state.items.push(...additions);
     render();
@@ -383,7 +387,19 @@
       input.className="name-input";input.type="text";input.placeholder="표정 이름 입력";input.maxLength=50;input.value=item.label||"";
       input.setAttribute("aria-label",item.name+"의 표정 이름");
       input.addEventListener("input",()=>{item.label=input.value;renderPreview();scheduleSave();});
-      body.append(input,node("small","file-caption",item.name));
+      const source=document.createElement("input");
+      source.className="name-input";source.type="text";source.value=item.name;
+      source.title="파일명 수정 (원본 파일은 변경하지 않음)";
+      source.setAttribute("aria-label","등록 파일명 수정");
+      source.addEventListener("change",async()=>{
+        const next=source.value.trim();if(!next){source.value=item.name;return;}
+        const oldLabel=labelFromFilename(item.name);
+        if(!item.label||item.label===oldLabel)item.label=labelFromFilename(next);
+        item.name=next;
+        renderCards();renderPreview();queueThumbnails();scheduleSave();
+        try{await putFiles([item]);}catch(e){notify("파일명 자동저장 실패",true);}
+      });
+      body.append(input,source);
       card.append(art,body);
       card.addEventListener("dragover",e=>{if(!movingId)return;e.preventDefault();e.dataTransfer.dropEffect="move";card.classList.add("drag-target");});
       card.addEventListener("dragleave",()=>card.classList.remove("drag-target"));
@@ -653,6 +669,19 @@
   }
   function init(){
     bindCrop();
+    const toolbar=node("div","panel");
+    const find=document.createElement("input");find.className="text-input";find.placeholder="찾을 문자열 (캐릭터 이름)";
+    const replacement=document.createElement("input");replacement.className="text-input";replacement.value="@";replacement.placeholder="바꿀 문자열";
+    const preview=node("p","muted caption","찾을 문자열을 입력하세요.");
+    const apply=node("button","btn outline","전체 표정명 치환");apply.type="button";
+    const fill=node("button","btn subtle","빈 표정명에 파일명 적용");fill.type="button";
+    const changes=()=>{const key=find.value.normalize("NFC");return key?state.items.map(item=>{const before=item.label||labelFromFilename(item.name);return {item,before,after:before.normalize("NFC").split(key).join(replacement.value).slice(0,50)};}).filter(x=>x.before!==x.after):[];};
+    const refresh=()=>{const rows=changes();preview.textContent=rows.length?rows.length+"개 변경: "+rows.slice(0,3).map(x=>x.before+" → "+x.after).join(" / "):"변경할 표정명이 없습니다.";};
+    find.addEventListener("input",refresh);replacement.addEventListener("input",refresh);
+    apply.addEventListener("click",()=>{const rows=changes();if(!rows.length){refresh();return;}if(!confirm(rows.length+"개 표정명을 변경할까요?"))return;rows.forEach(x=>x.item.label=x.after);renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(rows.length+"개 표정명을 변경했습니다.");});
+    fill.addEventListener("click",()=>{let count=0;state.items.forEach(item=>{if(!item.label&&labelFromFilename(item.name)){item.label=labelFromFilename(item.name);count++;}});renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(count+"개 표정명을 채웠습니다.");});
+    toolbar.append(node("strong",null,"표정명 일괄 편집"),find,replacement,preview,apply,fill,node("p","muted caption","숫자 파일명은 자동 복원할 수 없습니다. 카드의 두 번째 입력란에서 등록 파일명을 수정하세요."));
+    $("cards").before(toolbar);
     attachDrop("baseDrop","baseInput",async files=>setBase(files[0]));
     attachDrop("facesDrop","facesInput",addFaces);
     $("projectTitle").addEventListener("input",e=>{
