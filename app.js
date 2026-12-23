@@ -585,7 +585,7 @@
         if(!Number.isSafeInteger(entry.size)||entry.size<0||offset+entry.size>file.size)throw new Error("이미지 데이터가 손상되었습니다.");
         const blob=file.slice(offset,offset+entry.size,entry.type||"application/octet-stream");
         entries.push({id:entry.id||id(),name:entry.name||"image.png",type:entry.type||"image/png",
-          file:blob,width:entry.width,height:entry.height,label:entry.label||"",role:entry.role});
+          file:blob,width:entry.width,height:entry.height,label:String(entry.label||"").trim()?entry.label:labelFromFilename(entry.name),role:entry.role});
         offset+=entry.size;
       }
       if(state.base?.url)URL.revokeObjectURL(state.base.url);
@@ -635,7 +635,7 @@
       if(base){state.base={...base,file:base.blob,url:URL.createObjectURL(base.blob)};delete state.base.blob;}
       state.items=(s.items||[]).map(x=>{
         const f=map.get(x.id);
-        return f?{...f,file:f.blob,label:x.label||"",thumb:null}:null;
+        return f?{...f,file:f.blob,label:String(x.label||"").trim()?x.label:labelFromFilename(f.name),thumb:null}:null;
       }).filter(Boolean);
       if(state.base||state.items.length){
         await loadBaseImage();render();
@@ -679,8 +679,10 @@
     const refresh=()=>{const rows=changes();preview.textContent=rows.length?rows.length+"개 변경: "+rows.slice(0,3).map(x=>x.before+" → "+x.after).join(" / "):"변경할 표정명이 없습니다.";};
     find.addEventListener("input",refresh);replacement.addEventListener("input",refresh);
     apply.addEventListener("click",()=>{const rows=changes();if(!rows.length){refresh();return;}if(!confirm(rows.length+"개 표정명을 변경할까요?"))return;rows.forEach(x=>x.item.label=x.after);renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(rows.length+"개 표정명을 변경했습니다.");});
-    fill.addEventListener("click",()=>{let count=0;state.items.forEach(item=>{if(!item.label&&labelFromFilename(item.name)){item.label=labelFromFilename(item.name);count++;}});renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(count+"개 표정명을 채웠습니다.");});
-    toolbar.append(node("strong",null,"표정명 일괄 편집"),find,replacement,preview,apply,fill,node("p","muted caption","숫자 파일명은 자동 복원할 수 없습니다. 카드의 두 번째 입력란에서 등록 파일명을 수정하세요."));
+    fill.addEventListener("click",()=>{let count=0;state.items.forEach(item=>{if(!String(item.label||"").trim()&&labelFromFilename(item.name)){item.label=labelFromFilename(item.name);count++;}});renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(count+"개 표정명을 채웠습니다.");});
+    const overwrite=node("button","btn outline","전체 표정명을 파일명으로 변경");overwrite.type="button";
+    overwrite.addEventListener("click",()=>{const rows=state.items.filter(item=>labelFromFilename(item.name)&&item.label!==labelFromFilename(item.name));if(!rows.length){notify("변경할 정상 파일명이 없습니다.");return;}if(!confirm(rows.length+"개 표정명을 파일명으로 변경할까요?"))return;rows.forEach(item=>item.label=labelFromFilename(item.name));renderCards();renderPreview();queueThumbnails();scheduleSave();refresh();notify(rows.length+"개 표정명을 변경했습니다.");});
+    toolbar.append(node("strong",null,"표정명 일괄 편집"),find,replacement,preview,apply,fill,overwrite,node("p","muted caption","숫자 파일명은 자동 복원할 수 없습니다. 카드의 두 번째 입력란에서 등록 파일명을 수정하세요."));
     $("cards").before(toolbar);
     attachDrop("baseDrop","baseInput",async files=>setBase(files[0]));
     attachDrop("facesDrop","facesInput",addFaces);
